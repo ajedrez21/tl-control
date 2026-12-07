@@ -255,12 +255,14 @@ export function prepareStory(db: Db, config: AppConfig, rawId: string, assignTo?
     },
     parentWorkItem: null,
     contextVersion,
-    repositories: config.repositories.map((r) => ({
-      repoId: r.repoId,
-      role: r.role,
-      baseRef: r.baseRef,
-      baseSha: get<{ last_analyzed_sha: string | null }>(db, "SELECT last_analyzed_sha FROM repositories WHERE id = ?", r.repoId)?.last_analyzed_sha ?? "unknown"
-    })),
+    repositories: config.repositories
+      .filter((r) => r.role === "frontend" || r.role === "backend" || r.role === "shared")
+      .map((r) => ({
+        repoId: r.repoId,
+        role: r.role,
+        baseRef: r.baseRef,
+        baseSha: get<{ last_analyzed_sha: string | null }>(db, "SELECT last_analyzed_sha FROM repositories WHERE id = ?", r.repoId)?.last_analyzed_sha ?? "unknown"
+      })),
     summary: {
       functionalGoal: story.title,
       currentBehavior: "Ver análisis; no inventar comportamiento ausente.",
@@ -393,8 +395,30 @@ export function azureDescriptionFromPayload(payload: Record<string, unknown>): s
   const fromFiles = textList(payload.files);
   const files = fromFiles.length ? fromFiles : textList(payload.archivosReferencia);
   const dod = textList(payload.dod);
+  const menuHtml = renderMenuSpec(payload.menuSpec);
+  if (menuHtml) parts.push(menuHtml);
+  const previewHtml = sanitizePreviewHtml(payload.previewHtml);
+  if (previewHtml) parts.push(`<h3>Screen preview</h3>\n${previewHtml}`);
+  const previewFile = text(payload.previewFileName);
+  if (previewFile) {
+    parts.push(
+      `<p><strong>NCSLite layout.</strong> Attachment <code>${escapeHtml(previewFile)}</code>. Same fields as the old form.</p>`
+    );
+  }
+  const modernFile = text(payload.modernFileName);
+  if (modernFile) {
+    parts.push(
+      `<p><strong>NWeb proposal.</strong> Attachment <code>${escapeHtml(modernFile)}</code>. Adapted to current NWeb (Invoice): collapsible Search, Apply/Clear, filters beside the label, empty grid until search, export and columns. Extra old filters under More filters.</p>`
+    );
+  }
+  const copyHtml = renderUiCopy(payload.uiCopy);
+  if (copyHtml) parts.push(copyHtml);
   if (pasos.length) parts.push(`<h3>Pasos</h3><ol>${pasos.map((step) => `<li>${escapeHtml(step)}</li>`).join("")}</ol>`);
   if (files.length) parts.push(`<h3>Archivos</h3><ul>${files.map((file) => `<li><code>${escapeHtml(file)}</code></li>`).join("")}</ul>`);
+  const snippet = text(payload.menuSnippet);
+  if (snippet) parts.push(`<p><strong>Menu snippet.</strong></p><p>${azureMultiline(snippet)}</p>`);
+  const pageHelper = text(payload.pageHelperSnippet);
+  if (pageHelper) parts.push(`<p><strong>pageHelper.</strong></p><p>${azureMultiline(pageHelper)}</p>`);
   if (dod.length) parts.push(`<h3>Definición de hecho</h3><ul>${dod.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`);
   const ctx = Array.isArray(payload.sourceContext) ? (payload.sourceContext as SourceContextItem[]) : [];
   const contextHtml = renderSourceContextForPublish(ctx);
@@ -503,6 +527,49 @@ function renderContratoApi(value: unknown, hideFront = false): string {
     if (map) parts.push(`<p><strong>Mapeo SP → DTO.</strong></p><p>${azureMultiline(map)}</p>`);
   }
   return parts.join("\n");
+}
+
+function renderMenuSpec(value: unknown): string {
+  if (!value || typeof value !== "object") return "";
+  const menu = value as Record<string, unknown>;
+  const name = text(menu.name);
+  if (!name) return "";
+  return [
+    "<h3>Menu</h3>",
+    `<p><strong>Accordion.</strong> ${escapeHtml(text(menu.listName) || "NCSLite")}</p>`,
+    `<p><strong>Submenu.</strong> ${escapeHtml(name)}</p>`,
+    `<p><strong>Permission.</strong> ${escapeHtml(text(menu.permission) || "NCSL")}</p>`,
+    `<p><strong>Route.</strong> ${escapeHtml(text(menu.path))}</p>`,
+    `<p><strong>pageHelper path.</strong> ${escapeHtml(text(menu.pageHelperPath))}</p>`,
+    `<p><strong>Folder.</strong> ${escapeHtml(text(menu.folder))}</p>`
+  ].join("\n");
+}
+
+function renderUiCopy(value: unknown): string {
+  if (!value || typeof value !== "object") return "";
+  const copy = value as Record<string, unknown>;
+  const lines = ["<h3>English UI copy</h3>"];
+  const title = text(copy.title);
+  if (title) lines.push(`<p><strong>Title.</strong> ${escapeHtml(title)}</p>`);
+  const groups: Array<[string, string]> = [
+    ["tabs", "Tabs"],
+    ["filters", "Filters"],
+    ["fields", "Fields"],
+    ["buttons", "Buttons"],
+    ["columns", "Columns"]
+  ];
+  for (const [key, label] of groups) {
+    const items = textList(copy[key]);
+    if (items.length) lines.push(`<p><strong>${label}.</strong> ${escapeHtml(items.join(" · "))}</p>`);
+  }
+  return lines.length > 1 ? lines.join("\n") : "";
+}
+
+function sanitizePreviewHtml(value: unknown): string {
+  const html = text(value);
+  if (!html) return "";
+  if (/<script|on\w+\s*=/i.test(html)) return "";
+  return html;
 }
 
 function azureMultiline(value: string): string {

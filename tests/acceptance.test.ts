@@ -11,11 +11,22 @@ import {
   isSafeAzureAttachmentUrl,
   rewriteAzureAttachmentUrls
 } from "../src/domain/azure-images.ts";
-import { calendarDaysBetween } from "../src/domain/time.ts";
+import { calendarDaysBetween, nowIso } from "../src/domain/time.ts";
 import { openDb, all, get, run } from "../src/storage/db.ts";
 import { backupDb, restoreDb } from "../src/storage/backup.ts";
 import { demoConfig, seedDemo } from "../src/demo/seed.ts";
 import { persistWorkItems, AzureDevOpsClient, syncIteration } from "../src/adapters/azure/client.ts";
+import {
+  ingestPrsFromWorkItemLinks,
+  matchConfiguredRepo,
+  persistPullRequests,
+  prsView,
+  reviewPullRequest,
+  syncPullRequests
+} from "../src/adapters/azure/prs.ts";
+import { applyAzurePrAction } from "../src/adapters/azure/pr-actions.ts";
+import { analyzePullRequest } from "../src/analysis/pr-review.ts";
+import { spanishUiHits } from "../src/analysis/gap/en.ts";
 import type { HttpClient, HttpRequest, HttpResponse } from "../src/adapters/http.ts";
 import { computeScope, computeSprintMetrics, isInProduction } from "../src/metrics/sprint.ts";
 import { refreshAlerts } from "../src/metrics/alerts.ts";
@@ -37,6 +48,14 @@ import { renderSpReport } from "../src/report/sp.ts";
 import { answerFunctionalQuestion, listFunctionalQuestions, publishFunctionalQuestions } from "../src/analysis/functional-questions.ts";
 import { findSandboxMentions, renderDailyReport, verdict } from "../src/report/daily.ts";
 import { loadMemberBoard, saveMemberBoard, inferBoardColumn, resolveBoardColumn, memberShortName } from "../src/domain/board.ts";
+import { parseNcsliteMenuText } from "../src/analysis/gap/ncslite-menu.ts";
+import { parseNwebScreensText } from "../src/analysis/gap/nweb-screens.ts";
+import { parseDatosSps } from "../src/analysis/gap/sp-extract.ts";
+import { isDone, matchScreen } from "../src/analysis/gap/match.ts";
+import { prepareGapItems, reviewGapItems } from "../src/analysis/gap/prepare.ts";
+import { parseFormLayoutText } from "../src/analysis/gap/form-layout.ts";
+import { buildScreenPreview, previewAttachmentFromPayload, previewAttachmentsFromPayload, wrapPreviewDocument } from "../src/analysis/gap/preview.ts";
+import { toEnglish, toPascalCase } from "../src/analysis/gap/en.ts";
 
 function seeded() {
   const dir = mkdtempSync(join(tmpdir(), "tlc-"));
@@ -1126,6 +1145,304 @@ test("pedido SQL trae relacionados en alta nueva y todos en corrección", () => 
   });
   assert.deepEqual(update.reads.map((sp) => sp.name), ["nweb_carga_motivos_combo", "nweb_log", "nweb_otra_consulta"]);
   assert.deepEqual(update.writes.map((sp) => sp.name), ["nweb_actua_emi_spots_alta"]);
+});
+
+test("gap parsea menú NCSLite y pantallas NWeb", () => {
+  const designer = `
+    Me.MenuStrip.Items.AddRange(New System.Windows.Forms.ToolStripItem() {Me.ConsultasToolStripMenuItem, Me.SalirToolStripMenuItem})
+    Me.ConsultasToolStripMenuItem.DropDownItems.AddRange(New System.Windows.Forms.ToolStripItem() {Me.ClientesToolStripMenuItem, Me.InvoiceDetailToolStripMenuItem})
+    Me.ConsultasToolStripMenuItem.Text = "Consultas"
+    Me.ClientesToolStripMenuItem.Text = "Clientes"
+    Me.InvoiceDetailToolStripMenuItem.Text = "Invoice Detail"
+    Me.SalirToolStripMenuItem.Text = "Salir"
+  `;
+  const code = `
+    Private Sub ClientesToolStripMenuItem_Click(sender As Object, e As EventArgs) Handles ClientesToolStripMenuItem.Click
+        frmClientes.MdiParent = Me
+        frmClientes.Show()
+    End Sub
+    Private Sub InvoiceDetailToolStripMenuItem_Click(sender As Object, e As EventArgs) Handles InvoiceDetailToolStripMenuItem.Click
+        frmConsultaInvoiceDetail.Show()
+    End Sub
+  `;
+  const ncsl = parseNcsliteMenuText(designer, code);
+  assert.equal(ncsl.some((s) => s.screen === "Clientes" && s.formName === "frmClientes"), true);
+  assert.equal(ncsl.some((s) => s.screen === "Invoice Detail"), true);
+  assert.equal(ncsl.some((s) => s.screen === "Salir"), false);
+
+  const nweb = parseNwebScreensText(`
+    export const menuOptionsConfigReports = () => [{
+      listName: "Reports",
+      options: [{
+        name: "Report Invoice",
+        nameUrl: "Invoice",
+        path: \`../../MoreOptions/Reports/Invoice\`,
+      }]
+    }];
+  `, `<Link to="/ProgramacionDiaria">PROGRAMACION DIARIA</Link>`);
+  assert.equal(nweb.some((s) => s.screen === "Report Invoice"), true);
+  assert.equal(nweb.some((s) => /ProgramacionDiaria/i.test(s.path)), true);
+
+  const invoice = ncsl.find((s) => s.screen === "Invoice Detail")!;
+  const matches = matchScreen(invoice, nweb);
+  assert.equal(isDone(matches), true);
+});
+
+test("gap extrae SP de Datos VB y arma borrador FE/BE", () => {
+  const sps = parseDatosSps(
+    `
+    Public Function Listar(DT As DataTable, ParamArray Parametros() As Object) As Boolean
+        cmd = New SqlCommand("clientes_listar")
+        cmd.CommandType = CommandType.StoredProcedure
+        cmd.Parameters.AddWithValue("@razon", Parametros(0))
+        cmd.Parameters.AddWithValue("@cuit", Parametros(1))
+    End Function
+    Public Function Grabar(Parametros() As Object) As Boolean
+        cmd = New SqlCommand("clientes_grabar")
+        cmd.Parameters.AddWithValue("@id", Parametros(0))
+    End Function
+    `,
+    "DClientes",
+    "Datos/DClientes.vb"
+  );
+  assert.equal(sps.some((sp) => sp.name === "clientes_listar" && sp.usage === "lectura"), true);
+  assert.equal(sps.some((sp) => sp.name === "clientes_grabar" && sp.usage === "envio"), true);
+
+  const { db, config } = seeded();
+  run(
+    db,
+    `INSERT INTO gap_items(id, scan_id, status, module, screen, menu_path, form_name, form_path, nweb_json, sps_json, review_status, publish_status, idempotency_key, updated_at)
+     VALUES (?, ?, 'missing', 'Tablas', 'Clientes', 'Tablas / Clientes', 'frmClientes', 'Presentacion/frmClientes.vb', '[]', ?, 'pending', 'local', 'gap:ncsl-tablas-clientes:story:v1', ?)`,
+    "ncsl-tablas-clientes",
+    "scan-1",
+    JSON.stringify(sps),
+    nowIso()
+  );
+  const prepared = prepareGapItems(db, config, ["ncsl-tablas-clientes"]);
+  assert.equal(prepared.prepared, 1);
+  const row = get<{ be_payload_json: string; fe_payload_json: string; story_payload_json: string }>(
+    db,
+    "SELECT story_payload_json, be_payload_json, fe_payload_json FROM gap_items WHERE id = ?",
+    "ncsl-tablas-clientes"
+  );
+  const story = JSON.parse(row!.story_payload_json) as { title: string; screen: string; previewHtml?: string };
+  const be = JSON.parse(row!.be_payload_json) as { layer: string; contratoApi: Array<{ sp: string; frontCall?: string }> };
+  const fe = JSON.parse(row!.fe_payload_json) as {
+    layer: string;
+    contratoApi: Array<{ frontCall?: string }>;
+    menuSpec?: { listName: string; permission: string; name: string; nameUrl: string };
+    previewHtml?: string;
+    uiCopy?: { title: string; filters: string[] };
+    pasos?: string[];
+  };
+  assert.match(story.title, /Clients/);
+  assert.equal(story.screen, "Clients");
+  assert.equal(be.layer, "BE");
+  assert.equal(fe.layer, "FE");
+  assert.equal(fe.menuSpec?.listName, "NCSLite");
+  assert.equal(fe.menuSpec?.permission, "NCSL");
+  assert.equal(fe.menuSpec?.name, "Clients");
+  assert.equal(fe.menuSpec?.nameUrl, "Clients");
+  assert.match(fe.previewHtml || "", /Legal name|Tax ID|Search/);
+  assert.match(fe.previewHtml || "", /background-color:#232b38/);
+  assert.match(story.previewHtml || "", /background-color:#232b38/);
+  assert.equal(fe.uiCopy?.title, "Clients");
+  assert.equal((fe.pasos || []).some((step) => /permission code NCSL|includes\("NCSL"\)/.test(step)), true);
+  assert.equal(be.contratoApi.some((item) => item.sp === "clientes_listar"), true);
+  assert.equal(Boolean(fe.contratoApi[0]?.frontCall), true);
+  assert.equal(Boolean(be.contratoApi[0]?.frontCall), false);
+  const azure = azureDescriptionFromPayload(fe);
+  assert.match(azure, /Screen preview/);
+  assert.match(azure, /background-color:#232b38/);
+  assert.match(azure, /permission/i);
+  assert.match(azureDescriptionFromPayload(story), /Screen preview/);
+  const reviewed = reviewGapItems(db, "approved");
+  assert.equal(reviewed.reviewed, 1);
+  const approved = get<{ review_status: string }>(db, "SELECT review_status FROM gap_items WHERE id = ?", "ncsl-tablas-clientes");
+  assert.equal(approved?.review_status, "approved");
+  db.close();
+});
+
+test("gap traduce UI al inglés y arma preview HTML estilo NWeb", () => {
+  assert.equal(toEnglish("Clientes"), "Clients");
+  assert.equal(toEnglish("Razón Social:"), "Legal name");
+  assert.equal(toEnglish("Caídos"), "Dropped");
+  assert.equal(toPascalCase("Ordenes del Cliente"), "ClientOrders");
+  const layout = parseFormLayoutText(`
+    Me.lblTitulo = New System.Windows.Forms.Label()
+    Me.lblTitulo.Text = "Clientes"
+    Me.GroupBox1 = New System.Windows.Forms.GroupBox()
+    Me.GroupBox1.Text = "BUSCAR"
+    Me.GroupBox1.Controls.Add(Me.txtBuscarRazon)
+    Me.GroupBox1.Controls.Add(Me.Label4)
+    Me.GroupBox1.Controls.Add(Me.btnBuscar)
+    Me.txtBuscarRazon = New System.Windows.Forms.TextBox()
+    Me.txtBuscarRazon.Location = New System.Drawing.Point(100, 47)
+    Me.Label4 = New System.Windows.Forms.Label()
+    Me.Label4.Location = New System.Drawing.Point(9, 52)
+    Me.Label4.Text = "Razón Social:"
+    Me.btnBuscar = New System.Windows.Forms.Button()
+    Me.btnBuscar.Text = "Buscar"
+    Me.TabPage1 = New System.Windows.Forms.TabPage()
+    Me.TabPage1.Text = "Listado"
+    Me.dataListado = New System.Windows.Forms.DataGridView()
+  `);
+  assert.equal(layout.title, "Clients");
+  assert.equal(layout.filters.some((field) => field.label === "Legal name"), true);
+  assert.equal(layout.filters.some((field) => field.label === "Clients"), false);
+  assert.equal(layout.buttons.some((btn) => btn.text === "Search"), true);
+  assert.equal(layout.tabs.some((tab) => tab.text === "List"), true);
+  const preview = buildScreenPreview({
+    screen: "Clientes",
+    menuPath: "Tablas / Clientes",
+    formName: "frmClientes",
+    layout,
+    sps: []
+  });
+  assert.equal(preview.menuSpec.permission, "NCSL");
+  assert.equal(preview.menuSpec.listName, "NCSLite");
+  assert.match(preview.previewHtml, /Legal name/);
+  assert.match(preview.previewHtml, /background-color:#2f5bea/);
+  assert.match(preview.previewUiHtml, /nweb-preview/);
+  assert.doesNotMatch(preview.previewHtml, /Razón Social/);
+  assert.match(preview.menuSnippet, /permissions.includes\("NCSL"\)/);
+  assert.equal(preview.previewFileName, "NCSLite-Clients-preview.html");
+  assert.equal(preview.modernFileName, "NCSLite-Clients-nweb.html");
+  assert.match(preview.modernPreviewHtml, /Apply/);
+  assert.match(preview.modernPreviewHtml, /Generate a search to see the data/);
+  assert.match(preview.modernPreviewHtml, /nw-search-bar/);
+  const attached = previewAttachmentsFromPayload({
+    previewUiHtml: preview.previewUiHtml,
+    menuSpec: preview.menuSpec,
+    previewFileName: preview.previewFileName,
+    modernPreviewHtml: preview.modernPreviewHtml,
+    modernFileName: preview.modernFileName
+  });
+  assert.deepEqual(attached.map((file) => file.fileName), [
+    "NCSLite-Clients-preview.html",
+    "NCSLite-Clients-nweb.html"
+  ]);
+  const file = wrapPreviewDocument(preview.menuSpec, preview.previewUiHtml);
+  assert.match(file, /<!DOCTYPE html>/);
+  assert.match(file, /\.np-btn-primary/);
+  assert.match(file, /nweb-preview/);
+  const fromPayload = previewAttachmentFromPayload({
+    previewUiHtml: preview.previewUiHtml,
+    menuSpec: preview.menuSpec,
+    previewFileName: preview.previewFileName
+  });
+  assert.equal(fromPayload?.fileName, "NCSLite-Clients-preview.html");
+  assert.match(fromPayload?.html || "", /Legal name/);
+});
+
+test("PRs del equipo se listan y se revisan en local", () => {
+  const { db, config } = seeded();
+  const view = prsView(db, config, "2026-10-03T12:00:00.000Z");
+  assert.equal(view.counts.active, 3);
+  assert.ok(view.items.some((pr) => pr.id === "pr-frontend-88" && pr.fromTeam && pr.memberId === "fe-lucia"));
+  const stale = view.items.find((pr) => pr.id === "pr-backend-91");
+  assert.equal(stale?.stale, true);
+  assert.equal(stale?.waitingReview, true);
+  const reviewed = view.items.find((pr) => pr.id === "pr-backend-90");
+  assert.equal(reviewed?.reviewStatus, "changes_requested");
+  const saved = reviewPullRequest(db, "pr-frontend-88", "approved", "LGTM con el flujo SSO.");
+  assert.equal(saved.ok, true);
+  assert.equal(prsView(db, config, "2026-10-03T12:00:00.000Z").items.find((pr) => pr.id === "pr-frontend-88")?.reviewStatus, "approved");
+  db.close();
+});
+
+test("PRs de Azure se persisten sin duplicar y mapean repo/autor", async () => {
+  const { db, config } = seeded();
+  assert.equal(matchConfiguredRepo(config, "frontend"), "frontend");
+  const payload = [{
+    pullRequestId: 101,
+    title: "Fix combo sucursal",
+    status: "active",
+    creationDate: "2026-10-01T12:00:00.000Z",
+    isDraft: false,
+    sourceRefName: "refs/heads/feat/combo",
+    targetRefName: "refs/heads/main",
+    createdBy: { id: "aad-lucia", displayName: "Lucía Fernández" },
+    reviewers: [{ id: "aad-martin", displayName: "Martín Soto", vote: 0, isRequired: true }],
+    repository: { id: "repo-fe", name: "frontend" },
+    _links: { web: { href: "https://dev.azure.com/fabrikam-demo/demo/_git/frontend/pullrequest/101" } }
+  }];
+  persistPullRequests(db, config, payload, "azure", "2026-10-03T12:00:00.000Z");
+  persistPullRequests(db, config, payload, "azure", "2026-10-03T12:00:00.000Z");
+  const rows = all<{ n: number }>(db, "SELECT COUNT(*) AS n FROM pull_requests WHERE id = 'pr-repo-fe-101'");
+  assert.equal(Number(rows[0]?.n), 1);
+  const view = prsView(db, config, "2026-10-03T12:00:00.000Z");
+  const pr = view.items.find((item) => item.id === "pr-repo-fe-101");
+  assert.equal(pr?.memberId, "fe-lucia");
+  assert.equal(pr?.fromTeam, true);
+  assert.equal(pr?.waitingReview, true);
+  const http: HttpClient = {
+    async request(req: HttpRequest): Promise<HttpResponse> {
+      if (req.url.includes("git/pullrequests") && req.url.includes("status=active")) {
+        return { status: 200, body: JSON.stringify({ value: payload }), headers: {} };
+      }
+      if (req.url.includes("git/pullrequests")) {
+        return { status: 200, body: JSON.stringify({ value: [] }), headers: {} };
+      }
+      if (req.url.includes("/workitems")) {
+        return { status: 200, body: JSON.stringify({ value: [{ id: 4106 }] }), headers: {} };
+      }
+      return { status: 404, body: "{}", headers: {} };
+    }
+  };
+  const client = new AzureDevOpsClient(config, http, { pat: "x" });
+  const coverage = await syncPullRequests(db, config, client);
+  assert.equal(coverage, "OK");
+  const linked = get<{ work_item_id: string | null }>(db, "SELECT work_item_id FROM pull_requests WHERE id = 'pr-repo-fe-101'");
+  assert.equal(linked?.work_item_id?.endsWith("/4106"), true);
+  db.close();
+});
+
+test("PRs se arman desde ArtifactLink si Azure Git no deja listar", () => {
+  const { db, config } = seeded();
+  run(
+    db,
+    "INSERT INTO work_item_relations(work_item_id, rel_type, target_id, target_url, attributes_json) VALUES (?, ?, ?, ?, ?)",
+    "fabrikam-demo/TL Control Demo/4112",
+    "ArtifactLink",
+    "2175",
+    "vstfs:///Git/PullRequestId/proj%2Frepo-guid%2F2175",
+    JSON.stringify({ resourceCreatedDate: "2026-10-01T12:00:00.000Z", name: "Pull Request" })
+  );
+  assert.equal(ingestPrsFromWorkItemLinks(db, config) > 0, true);
+  const pr = prsView(db, config, "2026-10-03T12:00:00.000Z").items.find((item) => item.azurePrId === 2175);
+  assert.equal(pr?.id, "pr-repo-guid-2175");
+  assert.equal(pr?.fromTeam, true);
+  db.close();
+});
+
+test("review de PR marca UI en español y falta de tests BE", () => {
+  const { db, config } = seeded();
+  const fe = analyzePullRequest(db, config, "pr-frontend-88", [{
+    path: "src/pages/Login.jsx",
+    changeType: "edit",
+    patch: `diff --git a/src/pages/Login.jsx b/src/pages/Login.jsx\n+          <button>Buscar</button>\n+          const label = "Guardar cliente";\n`
+  }]);
+  assert.equal(fe.verdict, "fail");
+  assert.ok(fe.findings.some((f) => f.check === "english"));
+  const be = analyzePullRequest(db, config, "pr-backend-90", [{
+    path: "NWeb.Api/Controllers/ClientesController.cs",
+    changeType: "add",
+    patch: "diff --git a/x.cs b/x.cs\n+public class ClientesController {}\n+        catch (Exception ex) {}\n"
+  }]);
+  assert.equal(be.verdict, "fail");
+  assert.ok(be.findings.some((f) => f.check === "tests"));
+  assert.ok(spanishUiHits("Guardar cliente").length > 0);
+  db.close();
+});
+
+test("aprobar PR en Azure no escribe si writes está apagado", async () => {
+  const { db, config } = seeded();
+  await assert.rejects(
+    () => applyAzurePrAction(db, config, "pr-frontend-88", "approve", "LGTM", true),
+    /writes.enabled/
+  );
+  db.close();
 });
 
 void existsSync;

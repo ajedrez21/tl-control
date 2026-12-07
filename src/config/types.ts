@@ -1,5 +1,12 @@
 export type MemberRole = "frontend" | "backend" | "other";
-export type RepoRole = "frontend" | "backend" | "shared";
+export type RepoRole = "frontend" | "backend" | "shared" | "legacy";
+
+export interface GapMigrationConfig {
+  iterationPath: string;
+  areaPath: string;
+  team: string;
+  sourceRepoId: string;
+}
 
 export interface AppConfig {
   timezone: string;
@@ -52,6 +59,7 @@ export interface AppConfig {
     dataDir: string;
     reportsDir: string;
   };
+  gapMigration?: GapMigrationConfig;
 }
 
 export function isPlaceholderOrg(organization: string): boolean {

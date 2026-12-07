@@ -15,6 +15,9 @@ import { listSpDossier } from "../metrics/sp-dossier.ts";
 import { renderSpReport } from "../report/sp.ts";
 import { answerFunctionalQuestion, listFunctionalQuestions, publishFunctionalQuestions } from "../analysis/functional-questions.ts";
 import { AzureDevOpsClient } from "../adapters/azure/client.ts";
+import { prDetail, prsView, reviewPullRequest, listStoryPullRequests, syncPullRequests } from "../adapters/azure/prs.ts";
+import { applyAzurePrAction, type AzurePrAction } from "../adapters/azure/pr-actions.ts";
+import { analyzePullRequest, loadAnalysis } from "../analysis/pr-review.ts";
 import { FetchHttpClient } from "../adapters/http.ts";
 import { renderDailyReport } from "../report/daily.ts";
 import { refreshAlerts } from "../metrics/alerts.ts";
@@ -33,6 +36,18 @@ import { loadMemberBoard, saveMemberBoard } from "../domain/board.ts";
 import { createAutoSync, type AutoSync } from "./auto-sync.ts";
 import { assertInsideDir } from "./safe-path.ts";
 import { assignDraft, publishApprovedDrafts, reviewDraft, type ReviewStatus } from "../analysis/drafts.ts";
+import {
+  gapSummary,
+  getGapItem,
+  listGapItems,
+  overrideGapItem,
+  prepareGapItems,
+  publishGapItems,
+  reviewGapItem,
+  reviewGapItems,
+  scanGap
+} from "../analysis/gap/index.ts";
+import type { GapStatus } from "../analysis/gap/types.ts";
 
 const DASHBOARD_DIR = resolve(fileURLToPath(new URL("../../dashboard/", import.meta.url)));
 
@@ -64,6 +79,9 @@ export function startDashboardServer(opts?: { config?: AppConfig; demo?: boolean
     });
   });
 
+  server.requestTimeout = 0;
+  server.headersTimeout = 0;
+  server.timeout = 0;
   server.listen(port, host);
   const url = `http://${host}:${port}/`;
   return {
@@ -266,6 +284,90 @@ async function api(
     json(res, 200, teamView(db, config, iteration));
     return;
   }
+  if (url.pathname === "/api/prs" && req.method === "GET") {
+    json(res, 200, { ...prsView(db, config), hasPat: Boolean(azurePat()), iteration, lastSync: lastSync(db) });
+    return;
+  }
+  if (url.pathname === "/api/prs/sync" && req.method === "POST") {
+    const pat = azurePat();
+    if (!pat) {
+      json(res, 400, { ok: false, error: "Sin PAT. Definí AZURE_DEVOPS_EXT_PAT o AZURE_DEVOPS_PAT y reiniciá el dashboard." });
+      return;
+    }
+    const client = new AzureDevOpsClient(config, new FetchHttpClient(), { pat });
+    void syncPullRequests(db, config, client)
+      .then((coverage) => {
+        const last = lastSync(db);
+        if (last?.coverage_json) {
+          try {
+            const cov = JSON.parse(last.coverage_json) as Record<string, string>;
+            cov.pullRequests = coverage;
+            run(db, "UPDATE sync_runs SET coverage_json = ? WHERE id = ?", JSON.stringify(cov), last.id);
+          } catch {
+            /* coverage local no crítica */
+          }
+        }
+        const view = prsView(db, config);
+        json(res, coverage === "UNAUTHORIZED" || coverage === "ERROR" ? 400 : 200, {
+          ok: coverage === "OK" || coverage === "PARTIAL",
+          coverage,
+          error: view.warning || (coverage === "UNAUTHORIZED" ? "Azure Git rechazó el listado de PRs." : undefined),
+          ...view
+        });
+      })
+      .catch((error) => json(res, 400, { ok: false, error: publicError(error) }));
+    return;
+  }
+  if (url.pathname.startsWith("/api/prs/") && url.pathname.endsWith("/review") && req.method === "POST") {
+    const id = decodeURIComponent(url.pathname.slice("/api/prs/".length, url.pathname.length - "/review".length).replace(/\/$/, ""));
+    readJson(req, (body) => {
+      try {
+        json(res, 200, reviewPullRequest(db, id, String(body.status ?? "pending"), String(body.note ?? "")));
+      } catch (error) {
+        json(res, 400, { ok: false, error: publicError(error) });
+      }
+    });
+    return;
+  }
+  if (url.pathname.startsWith("/api/prs/") && url.pathname.endsWith("/analyze") && req.method === "POST") {
+    const id = decodeURIComponent(url.pathname.slice("/api/prs/".length, url.pathname.length - "/analyze".length).replace(/\/$/, ""));
+    try {
+      json(res, 200, { ok: true, analysis: analyzePullRequest(db, config, id) });
+    } catch (error) {
+      json(res, 400, { ok: false, error: publicError(error) });
+    }
+    return;
+  }
+  if (url.pathname.startsWith("/api/prs/") && url.pathname.endsWith("/azure") && req.method === "POST") {
+    const id = decodeURIComponent(url.pathname.slice("/api/prs/".length, url.pathname.length - "/azure".length).replace(/\/$/, ""));
+    readJson(req, (body) => {
+      const action = String(body.action ?? "comment") as AzurePrAction;
+      void applyAzurePrAction(db, config, id, action, String(body.text ?? ""), Boolean(body.confirm))
+        .then((result) => json(res, 200, result))
+        .catch((error) => json(res, 400, { ok: false, error: publicError(error) }));
+    });
+    return;
+  }
+  if (url.pathname.startsWith("/api/prs/") && req.method === "GET") {
+    const id = decodeURIComponent(url.pathname.slice("/api/prs/".length));
+    const pat = azurePat();
+    const client = pat ? new AzureDevOpsClient(config, new FetchHttpClient(), { pat }) : null;
+    void prDetail(db, config, client, id)
+      .then((data) => {
+        if (data && "error" in data && data.error) {
+          json(res, 404, data);
+          return;
+        }
+        json(res, 200, {
+          ...data,
+          analysis: loadAnalysis(db, id),
+          writesEnabled: config.azure.writes.enabled,
+          hasPat: Boolean(pat)
+        });
+      })
+      .catch((error) => json(res, 400, { ok: false, error: publicError(error) }));
+    return;
+  }
   if (url.pathname === "/api/releases") {
     json(res, 200, { releases: listReleases(db, url.searchParams.get("id") ?? undefined) });
     return;
@@ -342,6 +444,86 @@ async function api(
       } catch (error) {
         json(res, 400, { ok: false, error: publicError(error) });
       }
+    });
+    return;
+  }
+  if (url.pathname === "/api/gap" && req.method === "GET") {
+    const summary = gapSummary(db, config);
+    json(res, 200, {
+      summary,
+      items: listGapItems(db, url.searchParams.get("status") ?? undefined),
+      writesEnabled: config.azure.writes.enabled,
+      hasPat: Boolean(azurePat()),
+      iteration: summary.iterationPath || config.azure.iterationPath,
+      lastSync: lastSync(db)
+    });
+    return;
+  }
+  if (url.pathname === "/api/gap/item" && req.method === "GET") {
+    const item = getGapItem(db, String(url.searchParams.get("id") ?? ""));
+    if (!item) {
+      json(res, 404, { ok: false, error: "NOT_FOUND" });
+      return;
+    }
+    json(res, 200, item);
+    return;
+  }
+  if (url.pathname === "/api/gap/scan" && req.method === "POST") {
+    try {
+      json(res, 200, scanGap(db, config));
+    } catch (error) {
+      json(res, 400, { ok: false, error: publicError(error) });
+    }
+    return;
+  }
+  if (url.pathname === "/api/gap/prepare" && req.method === "POST") {
+    readJson(req, (body) => {
+      try {
+        const ids = Array.isArray(body.ids) ? body.ids.map((id) => String(id)) : undefined;
+        json(res, 200, prepareGapItems(db, config, ids?.length ? ids : undefined));
+      } catch (error) {
+        json(res, 400, { ok: false, error: publicError(error) });
+      }
+    });
+    return;
+  }
+  if (url.pathname === "/api/gap/review" && req.method === "POST") {
+    readJson(req, (body) => {
+      try {
+        const status = String(body.status ?? "pending") as "pending" | "approved" | "rejected";
+        const ids = Array.isArray(body.ids)
+          ? body.ids.map((id) => String(id))
+          : body.id
+            ? [String(body.id)]
+            : undefined;
+        if (ids?.length === 1 && body.id && !body.ids) {
+          json(res, 200, { ok: true, item: reviewGapItem(db, ids[0], status), reviewed: 1 });
+          return;
+        }
+        json(res, 200, reviewGapItems(db, status, ids));
+      } catch (error) {
+        json(res, 400, { ok: false, error: publicError(error) });
+      }
+    });
+    return;
+  }
+  if (url.pathname === "/api/gap/override" && req.method === "POST") {
+    readJson(req, (body) => {
+      try {
+        const status = body.status == null || body.status === "" ? null : String(body.status) as GapStatus;
+        json(res, 200, { ok: true, item: overrideGapItem(db, String(body.id ?? ""), status) });
+      } catch (error) {
+        json(res, 400, { ok: false, error: publicError(error) });
+      }
+    });
+    return;
+  }
+  if (url.pathname === "/api/gap/publish" && req.method === "POST") {
+    readJson(req, (body) => {
+      const ids = Array.isArray(body.ids) ? body.ids.map((id) => String(id)) : undefined;
+      void publishGapItems(db, config, Boolean(body.confirm), ids?.length ? ids : undefined)
+        .then((result) => json(res, result.ok ? 200 : 400, result))
+        .catch((error) => json(res, 400, { ok: false, error: publicError(error) }));
     });
     return;
   }
@@ -677,6 +859,7 @@ function storyDetail(db: Db, config: AppConfig, raw: string, iteration: string) 
       description_html: displayHtml(String(c.description_html ?? ""))
     })),
     note: get(db, "SELECT note, updated_at FROM tl_notes WHERE work_item_id = ?", id),
+    pullRequests: listStoryPullRequests(db, config, id),
     release: storyReleaseStatus(db, id),
     timezone: config.timezone,
     iteration,

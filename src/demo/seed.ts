@@ -77,7 +77,8 @@ export function demoConfig(): AppConfig {
     },
     repositories: [
       { repoId: "frontend", role: "frontend", localPath: "", baseRef: "main", analysisCommand: "" },
-      { repoId: "backend", role: "backend", localPath: "", baseRef: "main", analysisCommand: "" }
+      { repoId: "backend", role: "backend", localPath: "", baseRef: "main", analysisCommand: "" },
+      { repoId: "ncslite", role: "legacy", localPath: "", baseRef: "dev", analysisCommand: "" }
     ],
     environments: {
       qa: { alias: "QA", azureEnv: "qa" },
@@ -112,7 +113,7 @@ export function seedDemo(db: Db, dataDir: string): void {
       DELETE FROM evidence; DELETE FROM attachments; DELETE FROM comments;
       DELETE FROM work_item_relations; DELETE FROM work_item_revisions;
       DELETE FROM scope_events; DELETE FROM sprint_baselines; DELETE FROM snapshots;
-      DELETE FROM pull_requests; DELETE FROM work_items; DELETE FROM tl_notes; DELETE FROM member_board;
+      DELETE FROM pr_analyses; DELETE FROM pr_reviews; DELETE FROM pull_requests; DELETE FROM work_items; DELETE FROM tl_notes; DELETE FROM member_board;
       DELETE FROM sync_runs; DELETE FROM repositories; DELETE FROM members;
       DELETE FROM iterations; DELETE FROM projects; DELETE FROM audit_log;
     `);
@@ -294,8 +295,78 @@ export function seedDemo(db: Db, dataDir: string): void {
     run(db, "UPDATE dependencies SET lifecycle = 'REQUESTED' WHERE id = 'dep-sp-4104-deploy'");
     run(db, "INSERT INTO dependency_intervals(dependency_id, blocked_at, unblocked_at, days_elapsed) VALUES (?, ?, ?, ?)", "dep-sp-4103", "2026-09-25T10:00:00.000Z", null, 8);
 
-    run(db, "INSERT INTO pull_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)", "pr-88", idOf(4112), "frontend", "SSO login button", "active", "https://dev.azure.com/fabrikam-demo/demo/_git/frontend/pullrequest/88", "2026-09-28T12:00:00.000Z", "demo");
-    run(db, "INSERT INTO pull_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)", "pr-90", idOf(4101), "backend", "POST clientes", "active", "https://dev.azure.com/fabrikam-demo/demo/_git/backend/pullrequest/90", "2026-10-02T12:00:00.000Z", "demo");
+    insertDemoPr(db, {
+      id: "pr-frontend-88",
+      workItemId: idOf(4112),
+      repoId: "frontend",
+      title: "SSO login button",
+      status: "active",
+      url: "https://dev.azure.com/fabrikam-demo/demo/_git/frontend/pullrequest/88",
+      createdAt: "2026-09-28T12:00:00.000Z",
+      azurePrId: 88,
+      authorName: "Lucía Fernández",
+      memberId: "fe-lucia",
+      sourceBranch: "feat/sso-login",
+      targetBranch: "main",
+      reviewers: [{ id: "aad-martin", name: "Martín Soto", uniqueName: null, vote: 0, isRequired: true }],
+      workItems: [{ azureId: 4112, workItemId: idOf(4112), title: "SSO en login", url: null }],
+      description: "Botón SSO en el login web. Reusa el flujo de sesión actual."
+    });
+    insertDemoPr(db, {
+      id: "pr-backend-90",
+      workItemId: idOf(4101),
+      repoId: "backend",
+      title: "POST clientes",
+      status: "active",
+      url: "https://dev.azure.com/fabrikam-demo/demo/_git/backend/pullrequest/90",
+      createdAt: "2026-10-02T12:00:00.000Z",
+      azurePrId: 90,
+      authorName: "Paula Ruiz",
+      memberId: "be-paula",
+      sourceBranch: "feat/alta-cliente",
+      targetBranch: "main",
+      reviewers: [{ id: "aad-diego", name: "Diego Álvarez", uniqueName: null, vote: 5, isRequired: true }],
+      workItems: [{ azureId: 4101, workItemId: idOf(4101), title: "Alta de cliente", url: null }],
+      description: "Endpoint POST /api/clientes con validación de CUIT."
+    });
+    insertDemoPr(db, {
+      id: "pr-backend-91",
+      workItemId: idOf(4103),
+      repoId: "backend",
+      title: "Listado movimientos con SP pendiente",
+      status: "active",
+      url: "https://dev.azure.com/fabrikam-demo/demo/_git/backend/pullrequest/91",
+      createdAt: "2026-09-20T12:00:00.000Z",
+      azurePrId: 91,
+      authorName: "Diego Álvarez",
+      memberId: "be-diego",
+      sourceBranch: "feat/movimientos",
+      targetBranch: "main",
+      isDraft: false,
+      reviewers: [{ id: "aad-sofia", name: "Sofía Benítez", uniqueName: null, vote: 0, isRequired: true }],
+      workItems: [{ azureId: 4103, workItemId: idOf(4103), title: "Movimientos", url: null }],
+      description: "Listado de movimientos. El SP todavía no tiene contrato confirmado."
+    });
+    insertDemoPr(db, {
+      id: "pr-frontend-92",
+      workItemId: idOf(4110),
+      repoId: "frontend",
+      title: "Home saldos",
+      status: "completed",
+      url: "https://dev.azure.com/fabrikam-demo/demo/_git/frontend/pullrequest/92",
+      createdAt: "2026-09-29T12:00:00.000Z",
+      closedAt: "2026-10-01T15:00:00.000Z",
+      azurePrId: 92,
+      authorName: "Martín Soto",
+      memberId: "fe-martin",
+      sourceBranch: "feat/saldos",
+      targetBranch: "main",
+      reviewers: [{ id: "aad-lucia", name: "Lucía Fernández", uniqueName: null, vote: 10, isRequired: true }],
+      workItems: [{ azureId: 4110, workItemId: idOf(4110), title: "Home / Saldos", url: null }],
+      description: "Tarjetas de saldo en home."
+    });
+    run(db, "INSERT INTO pr_reviews(pr_id, status, note, reviewed_at, reviewed_by) VALUES (?, ?, ?, ?, ?)",
+      "pr-backend-90", "changes_requested", "Falta el caso CUIT inválido en el test.", "2026-10-02T18:00:00.000Z", "TL");
 
     run(db, "INSERT INTO release_packages VALUES (?, ?, ?, ?)", "rel-2026-10-1", "Release 2026.10.1", "2026-10-08T00:00:00.000Z", "Paquete quincenal");
     run(db, "INSERT INTO release_packages VALUES (?, ?, ?, ?)", "rel-2026-09-2", "Release 2026.09.2", "2026-09-25T00:00:00.000Z", "Paquete anterior");
@@ -435,4 +506,58 @@ function insertDep(db: Db, id: string, wi: string, kind: string, status: string,
 function insertDraft(db: Db, id: string, parent: string, title: string, layer: string, assigned: string | null): void {
   run(db, "INSERT INTO draft_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     id, parent, title, layer, assigned, JSON.stringify({ objetivo: title, assigned: assigned ?? "UNASSIGNED" }), null, "local", "pending", id);
+}
+
+function insertDemoPr(db: Db, pr: {
+  id: string;
+  workItemId: string;
+  repoId: string;
+  title: string;
+  status: string;
+  url: string;
+  createdAt: string;
+  closedAt?: string;
+  azurePrId: number;
+  authorName: string;
+  memberId: string;
+  sourceBranch: string;
+  targetBranch: string;
+  isDraft?: boolean;
+  reviewers: unknown[];
+  workItems: unknown[];
+  description: string;
+}): void {
+  run(
+    db,
+    `INSERT INTO pull_requests (
+      id, work_item_id, repo_id, title, status, url, created_at, source,
+      azure_pr_id, azure_repo_id, azure_repo_name, author_id, author_name, member_id,
+      source_branch, target_branch, is_draft, merge_status, reviewers_json, work_items_json,
+      description, updated_at, closed_at, fetched_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    pr.id,
+    pr.workItemId,
+    pr.repoId,
+    pr.title,
+    pr.status,
+    pr.url,
+    pr.createdAt,
+    "demo",
+    pr.azurePrId,
+    pr.repoId,
+    pr.repoId,
+    pr.memberId,
+    pr.authorName,
+    pr.memberId,
+    pr.sourceBranch,
+    pr.targetBranch,
+    pr.isDraft ? 1 : 0,
+    pr.status === "completed" ? "succeeded" : "succeeded",
+    JSON.stringify(pr.reviewers),
+    JSON.stringify(pr.workItems),
+    pr.description,
+    pr.createdAt,
+    pr.closedAt ?? null,
+    pr.createdAt
+  );
 }

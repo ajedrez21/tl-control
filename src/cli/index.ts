@@ -10,6 +10,7 @@ import { runDoctor } from "./doctor.ts";
 import { AzureDevOpsClient, syncIteration } from "../adapters/azure/client.ts";
 import { FetchHttpClient } from "../adapters/http.ts";
 import { analyzeStory, analyzeSp, prepareStory } from "../analysis/story.ts";
+import { gapSummary, listGapItems, prepareGapItems, publishGapItems, scanGap } from "../analysis/gap/index.ts";
 import { computeSprintMetrics } from "../metrics/sprint.ts";
 import { refreshAlerts } from "../metrics/alerts.ts";
 import { listReleases } from "../metrics/releases.ts";
@@ -139,6 +140,49 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
       db.close();
       return;
     }
+    case "gap-scan":
+    case "gap": {
+      const config = loadConfig();
+      const db = openDb(dbPath(config));
+      try {
+        if (cmd === "gap-scan" || flags.scan) print(scanGap(db, config));
+        else print({ summary: gapSummary(db, config), items: listGapItems(db, flags.status ? String(flags.status) : undefined) });
+      } catch (error) {
+        print({ ok: false, error: String(error) });
+        process.exitCode = 1;
+      } finally {
+        db.close();
+      }
+      return;
+    }
+    case "gap-prepare": {
+      const config = loadConfig();
+      const db = openDb(dbPath(config));
+      try {
+        const ids = rest.length ? rest : flags.id ? [String(flags.id)] : undefined;
+        print(prepareGapItems(db, config, ids));
+      } catch (error) {
+        print({ ok: false, error: String(error) });
+        process.exitCode = 1;
+      } finally {
+        db.close();
+      }
+      return;
+    }
+    case "gap-publish": {
+      const config = loadConfig();
+      const db = openDb(dbPath(config));
+      try {
+        const ids = rest.length ? rest : undefined;
+        print(await publishGapItems(db, config, Boolean(flags.confirm), ids));
+      } catch (error) {
+        print({ ok: false, error: String(error) });
+        process.exitCode = 1;
+      } finally {
+        db.close();
+      }
+      return;
+    }
     case "prepare-story": {
       const config = loadConfig();
       const db = openDb(dbPath(config));
@@ -252,6 +296,10 @@ function helpText(): string {
   analyze-story <id>
   analyze-sp <id> [--not-needed] [--confirm --name SP --note texto]
   prepare-story <id> [--assign id] [--preview]
+  gap-scan                      Compara pantallas NCSLite vs NWeb
+  gap [--status missing|done|extra]
+  gap-prepare [id...]
+  gap-publish [--confirm] [id...]
   publish <id> [--rev N] [--confirm]
   daily-control
   release-status [id]

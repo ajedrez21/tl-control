@@ -68,8 +68,21 @@
       "localPath": "",
       "baseRef": "main",
       "analysisCommand": ""
+    },
+    {
+      "repoId": "ncslite",
+      "role": "legacy",
+      "localPath": "",
+      "baseRef": "dev",
+      "analysisCommand": ""
     }
   ],
+  "gapMigration": {
+    "iterationPath": "NCSLite\\NWEBSprint 1",
+    "areaPath": "NCSLite",
+    "team": "NCSL to NWEB",
+    "sourceRepoId": "ncslite"
+  },
   "environments": {
     "qa": { "alias": "QA", "azureEnv": "" },
     "uat": { "alias": "UAT", "azureEnv": "" },

@@ -9,8 +9,11 @@ const routes = {
   card: renderCard,
   grid: renderGrid,
   story: renderStory,
+  gap: renderGap,
   sp: renderSp,
   team: renderTeam,
+  prs: renderPrs,
+  pr: renderPr,
   releases: renderReleases,
   security: renderSecurity,
   history: renderHistory
@@ -21,12 +24,23 @@ document.getElementById("theme-btn").addEventListener("click", toggleTheme);
 document.getElementById("refresh-btn").addEventListener("click", syncNow);
 setInterval(() => { void watchAutoSync(); }, 60_000);
 document.getElementById("modal-close").addEventListener("click", () => document.getElementById("modal").classList.add("hidden"));
+document.getElementById("gap-modal-close").addEventListener("click", closeGapModal);
+document.getElementById("gap-modal").addEventListener("click", (e) => {
+  if (e.target.id === "gap-modal") closeGapModal();
+});
 document.addEventListener("keydown", (e) => {
-  if (e.key === "/" && e.target.tagName !== "INPUT") {
+  if (e.key === "/" && e.target.tagName !== "INPUT" && e.target.tagName !== "SELECT" && e.target.tagName !== "TEXTAREA") {
     e.preventDefault();
     document.getElementById("q")?.focus();
   }
-  if (e.key === "Escape") document.getElementById("modal").classList.add("hidden");
+  if (e.key === "Escape") {
+    const gapModal = document.getElementById("gap-modal");
+    if (gapModal && !gapModal.classList.contains("hidden")) {
+      closeGapModal();
+      return;
+    }
+    document.getElementById("modal").classList.add("hidden");
+  }
 });
 if (localStorage.getItem("tl-theme") === "dark") document.documentElement.dataset.theme = "dark";
 paintThemeButton();
@@ -261,6 +275,249 @@ async function renderSeguimiento() {
     ${boardHtml(data.board)}
   `;
   wireBoard(data.board);
+}
+
+async function renderGap() {
+  const data = await api("/api/gap");
+  paintMeta(data);
+  const s = data.summary || {};
+  const items = data.items || [];
+  const warning = s.warning ? `<p class="hint">${esc(s.warning)}</p>` : "";
+  main.innerHTML = `
+    <h1>NCSLite → NWeb</h1>
+    <p class="hint">Compara el menú de NCSLite con las pantallas ya hechas en NWeb. Las que faltan se convierten en historia + subtareas FE/BE hacia ${esc(s.iterationPath || "NWEBSprint 1")} (${esc(s.team || "NCSL to NWEB")}). FE: menú NCSLite / permiso NCSL, UI en inglés y preview HTML.</p>
+    ${warning}
+    <section class="cards">
+      ${cardLite("NCSLite", s.ncsliteCount ?? "—", "pantallas de menú")}
+      ${cardLite("Ya en NWeb", s.done ?? 0, "no se recrean")}
+      ${cardLite("Faltan", s.missing ?? 0, "para generar historias")}
+      ${cardLite("Borradores", s.prepared ?? 0, "preparadas, aún locales")}
+      ${cardLite("Aprobadas", s.approved ?? 0, "listas para publicar")}
+    </section>
+    <div class="toolbar">
+      <button type="button" class="primary" id="gap-scan">Comparar pantallas</button>
+      <button type="button" id="gap-prepare-missing">Preparar faltantes</button>
+      <button type="button" id="gap-approve-missing">Aprobar faltantes preparadas</button>
+      <button type="button" class="primary" id="gap-publish" ${data.writesEnabled ? "" : "disabled"}>Publicar aprobadas</button>
+    </div>
+    <p class="hint">Repos: NCSLite ${esc(s.repos?.ncslite?.available ? "ok" : "no")} · FE ${esc(s.repos?.frontend?.available ? "ok" : "no")} · BE ${esc(s.repos?.backend?.available ? "ok" : "no")}. Scan: ${esc(s.createdAt || "nunca")}. Escritura Azure: ${data.writesEnabled ? "habilitada" : "apagada"}.</p>
+    <section class="panel">
+      <div class="toolbar">
+        <label>Filtro <select id="gap-filter">
+          <option value="">Todas</option>
+          <option value="missing">Faltan</option>
+          <option value="done">Ya en NWeb</option>
+          <option value="extra">Solo NWeb</option>
+        </select></label>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th></th><th>Estado</th><th>Módulo</th><th>Pantalla</th><th>NCSLite</th><th>NWeb</th><th>SP</th><th>Azure</th><th></th></tr></thead>
+        <tbody id="gap-rows">${gapRowsHtml(items)}</tbody>
+      </table></div>
+    </section>
+  `;
+  const draw = () => {
+    const filter = document.getElementById("gap-filter").value;
+    const rows = filter ? items.filter((item) => item.status === filter) : items;
+    document.getElementById("gap-rows").innerHTML = gapRowsHtml(rows);
+    wireGapRows(data);
+  };
+  document.getElementById("gap-filter").addEventListener("change", draw);
+  document.getElementById("gap-scan").addEventListener("click", async () => {
+    try {
+      status("ok", "Comparando pantallas de los 3 repos…");
+      await postLocal("/api/gap/scan", {});
+      status("ok", "Comparación lista.");
+      await renderGap();
+    } catch (err) {
+      status("error", err.message);
+    }
+  });
+  document.getElementById("gap-prepare-missing").addEventListener("click", async () => {
+    const btn = document.getElementById("gap-prepare-missing");
+    const ids = selectedGapIds("missing");
+    const count = ids.length || items.filter((item) => item.status === "missing").length;
+    btn.disabled = true;
+    btn.classList.add("is-busy");
+    status("ok", `Preparando ${count} pantalla(s)… esto puede tardar unos segundos.`);
+    try {
+      const result = await postLocal("/api/gap/prepare", ids.length ? { ids } : {});
+      status("ok", `Listo: ${result.prepared} borradores locales (historia + FE + BE). Todavía no se subió a Azure.`);
+      await renderGap();
+    } catch (err) {
+      btn.disabled = false;
+      btn.classList.remove("is-busy");
+      status("error", err.message);
+    }
+  });
+  document.getElementById("gap-approve-missing").addEventListener("click", async () => {
+    const btn = document.getElementById("gap-approve-missing");
+    const ids = selectedGapIds("missing").filter((id) => items.find((item) => item.id === id)?.prepared);
+    const count = ids.length || items.filter((item) => item.status === "missing" && item.prepared).length;
+    if (!count) {
+      status("error", "No hay faltantes preparadas para aprobar. Tocá Preparar faltantes antes.");
+      return;
+    }
+    btn.disabled = true;
+    btn.classList.add("is-busy");
+    status("ok", `Aprobando ${count} borrador(es)…`);
+    try {
+      const result = await postLocal("/api/gap/review", ids.length ? { ids, status: "approved" } : { status: "approved" });
+      status("ok", `Aprobadas ${result.reviewed ?? count}. Siguiente: Publicar aprobadas (eso sí sube a Azure).`);
+      await renderGap();
+    } catch (err) {
+      btn.disabled = false;
+      btn.classList.remove("is-busy");
+      status("error", err.message);
+    }
+  });
+  document.getElementById("gap-publish").addEventListener("click", async () => {
+    const btn = document.getElementById("gap-publish");
+    const ids = selectedGapIds("missing").filter((id) => items.find((item) => item.id === id)?.reviewStatus === "approved");
+    btn.disabled = true;
+    btn.classList.add("is-busy");
+    status("ok", "Preparando publicación…");
+    try {
+      const preview = await postLocal("/api/gap/publish", { confirm: false, ...(ids.length ? { ids } : {}) });
+      if (!confirm(`${preview.reason}\n\n¿Crear en Azure las historias y subtareas FE/BE?`)) {
+        status("ok", "Publicación cancelada.");
+        btn.disabled = false;
+        btn.classList.remove("is-busy");
+        return;
+      }
+      status("ok", "Publicando en Azure… no cierres esta pestaña. Puede tardar varios minutos.");
+      const result = await postLocal("/api/gap/publish", { confirm: true, ...(ids.length ? { ids } : {}) });
+      status(result.ok ? "ok" : "error", result.reason || (result.ok ? "Publicado." : "Falló la publicación."));
+      await renderGap();
+    } catch (err) {
+      btn.disabled = false;
+      btn.classList.remove("is-busy");
+      status("error", err.message);
+    }
+  });
+  wireGapRows(data);
+}
+
+function cardLite(label, value, hint) {
+  return `<article class="card"><p class="hint">${esc(label)}</p><p class="value">${esc(String(value))}</p><p class="hint">${esc(hint)}</p></article>`;
+}
+
+function gapRowsHtml(items) {
+  if (!items.length) return `<tr><td colspan="9"><div class="empty">Sin datos. Tocá Comparar pantallas.</div></td></tr>`;
+  return items.map((item) => `
+    <tr data-gap-id="${esc(item.id)}" data-gap-status="${esc(item.status)}">
+      <td>${item.status === "missing" ? `<input type="checkbox" data-gap-check value="${esc(item.id)}" ${item.storyAzureId ? "disabled" : ""}/>` : ""}</td>
+      <td><span class="pill gap-${esc(item.status)}">${esc(gapStatusLabel(item.status))}</span></td>
+      <td>${esc(item.module || "—")}</td>
+      <td>${esc(item.screen || "—")}</td>
+      <td>${esc(item.formName || item.menuPath || "—")}</td>
+      <td>${item.nweb?.length ? esc(item.nweb.map((n) => n.screen || n.path).join(", ")) : "—"}</td>
+      <td>${item.sps?.length ?? 0}</td>
+      <td>${item.storyAzureId ? `<a href="#/story/${item.storyAzureId}">#${item.storyAzureId}</a>` : item.reviewStatus === "approved" ? `<span class="pill gap-approved">aprobado</span>` : item.prepared ? `<span class="pill gap-prepared">borrador</span>` : "—"}</td>
+      <td><button type="button" data-gap-open="${esc(item.id)}">Ver</button></td>
+    </tr>`).join("");
+}
+
+function gapStatusLabel(status) {
+  if (status === "missing") return "Falta";
+  if (status === "done") return "En NWeb";
+  if (status === "extra") return "Solo NWeb";
+  return status;
+}
+
+function selectedGapIds(status) {
+  return [...main.querySelectorAll("[data-gap-check]:checked")]
+    .map((el) => el.value)
+    .filter((id) => {
+      const row = main.querySelector(`[data-gap-id="${cssEscape(id)}"]`);
+      return !status || row?.dataset.gapStatus === status;
+    });
+}
+
+function cssEscape(value) {
+  return value.replace(/"/g, '\\"');
+}
+
+function closeGapModal() {
+  document.getElementById("gap-modal")?.classList.add("hidden");
+}
+
+async function openGapItem(id, data) {
+  const item = await api(`/api/gap/item?id=${encodeURIComponent(id)}`);
+  const modal = document.getElementById("gap-modal");
+  const body = document.getElementById("gap-modal-body");
+  document.getElementById("gap-modal-title").textContent = item.story?.screen || item.screen || item.id;
+  body.innerHTML = gapDetailHtml(item, data);
+  body.scrollTop = 0;
+  modal.classList.remove("hidden");
+  body.querySelector("[data-gap-override]")?.addEventListener("change", async (e) => {
+    try {
+      await postLocal("/api/gap/override", { id: item.id, status: e.target.value || null });
+      await renderGap();
+      await openGapItem(item.id, await api("/api/gap"));
+    } catch (err) {
+      status("error", err.message);
+    }
+  });
+  body.querySelector("[data-gap-review]")?.addEventListener("click", async () => {
+    try {
+      await postLocal("/api/gap/review", { id: item.id, status: "approved" });
+      status("ok", "Borrador aprobado.");
+      await renderGap();
+      await openGapItem(item.id, await api("/api/gap"));
+    } catch (err) {
+      status("error", err.message);
+    }
+  });
+}
+
+function wireGapRows(data) {
+  main.querySelectorAll("[data-gap-open]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await openGapItem(btn.dataset.gapOpen, data);
+      } catch (err) {
+        status("error", err.message);
+      }
+    });
+  });
+}
+
+function gapDetailHtml(item, data) {
+  const sps = (item.sps || []).map((sp) => `<li><code>${esc(sp.name)}</code> · ${esc(sp.usage)} · ${esc((sp.params || []).join(", ") || "sin params")} · ${esc(sp.file)}</li>`).join("") || "<li>Sin SP leídos del formulario.</li>";
+  const nweb = (item.nweb || []).map((n) => `<li>${esc(n.screen)} · ${esc(n.path)} ${n.reason ? `· ${esc(n.reason)}` : ""}</li>`).join("") || "<li>Sin match en NWeb.</li>";
+  const fe = item.fe || {};
+  const menu = fe.menuSpec || item.story?.menuSpec;
+  const preview = fe.previewUiHtml || fe.previewHtml || "";
+  const story = item.story ? `<pre>${esc(JSON.stringify({ title: item.story.title, objetivo: item.story.objetivo, contratoApi: item.story.contratoApi, menuSpec: item.story.menuSpec, uiCopy: item.story.uiCopy }, null, 2))}</pre>` : "<p class=\"hint\">Todavía no hay borrador. Prepará esta pantalla.</p>";
+  const menuLine = menu
+    ? `<p><strong>Menú NWeb.</strong> ${esc(menu.listName || "NCSLite")} → ${esc(menu.name || "")} · permiso ${esc(menu.permission || "NCSL")} · ${esc(menu.path || "")}</p>`
+    : "";
+  const fePasos = (fe.pasos || []).map((step) => `<li>${esc(step)}</li>`).join("");
+  const bePasos = ((item.be || {}).pasos || []).map((step) => `<li>${esc(step)}</li>`).join("");
+  return `
+    <p class="hint">${esc(item.menuPath || "")} · form ${esc(item.formName || "—")}</p>
+    ${menuLine}
+    <p>
+      Marcar como
+      <select data-gap-override>
+        <option value="">automático (${esc(gapStatusLabel(item.status))})</option>
+        <option value="missing" ${item.overrideStatus === "missing" ? "selected" : ""}>Falta (crear historia)</option>
+        <option value="done" ${item.overrideStatus === "done" ? "selected" : ""}>Ya está en NWeb</option>
+      </select>
+      ${item.prepared && item.status === "missing" && item.reviewStatus !== "approved" ? `<button type="button" data-gap-review>Aprobar borrador</button>` : ""}
+    </p>
+    <h3>SP NCSLite</h3>
+    <ul>${sps}</ul>
+    <h3>Match NWeb</h3>
+    <ul>${nweb}</ul>
+    ${preview ? `<h3>Vista previa FE (inglés · look NWeb)</h3><div class="nweb-preview-host">${preview}</div>` : ""}
+    ${fePasos ? `<h3>Pasos FE</h3><ol>${fePasos}</ol>` : ""}
+    ${bePasos ? `<h3>Pasos BE</h3><ol>${bePasos}</ol>` : ""}
+    <h3>Borrador (mismo formato FE/BE)</h3>
+    ${story}
+    <p class="hint">FE: accordion NCSLite + permiso NCSL + preview HTML + Invoice. Copy en inglés. BE: ReporteController POST+DTO y currentStoredProc. Iteración destino: ${esc(data.summary?.iterationPath || "")}.</p>
+  `;
 }
 
 function wireDaily(data) {
@@ -550,7 +807,7 @@ function paintMeta(data) {
   if (data.demo) status("demo", `${data.demoWarning || "Modo demo"} · cobertura PR=${cov.pullRequests || "?"} deploy=${cov.deployments || "?"}`);
   else if (data.hasPat === false) status("error", "Sin PAT en este proceso. Sincronizar no puede hablar con Azure. Definí AZURE_DEVOPS_EXT_PAT o un .env local y reiniciá el dashboard.");
   else if (!sync) status("offline", "Sin sincronización. El dashboard muestra el último snapshot local.");
-  else status("ok", `Azure NCSLite · última sync ${formatWhen(sync.finished_at)}. PR/deploys no se sincronizan aún.`);
+  else status("ok", `Azure NCSLite · última sync ${formatWhen(sync.finished_at)}. PR=${cov.pullRequests || "?"} · deploys=${cov.deployments || "?"}.`);
 }
 
 function formatWhen(iso) {
@@ -889,6 +1146,8 @@ async function renderStory(id) {
     <section id="tab-gaps" class="panel hidden"><ul>${data.questions.map((q) => `<li>${q.blocking ? "BLOQUEA · " : ""}${esc(q.question)}</li>`).join("") || "<li>Sin preguntas</li>"}</ul></section>
     <section id="tab-deps" class="panel hidden">${data.dependencies?.length ? `<ul>${data.dependencies.map((d) => `<li>${esc(d.kind)} · ${esc(d.name || d.id)} · ${esc(d.status)}</li>`).join("")}</ul>` : "<p>Sin dependencias.</p>"}</section>
     <section id="tab-prs" class="panel hidden">
+      <h2>Pull requests</h2>
+      ${data.pullRequests?.length ? `<ul>${data.pullRequests.map((pr) => `<li><a href="#/pr/${encodeURIComponent(pr.id)}">${pr.azurePrId ? `#${pr.azurePrId}` : pr.id} ${esc(pr.title)}</a> · ${esc(pr.status)} · ${esc(pr.memberName || pr.authorName || "")} · ${esc(pr.repoId || "")}</li>`).join("")}</ul>` : "<p>Sin PRs vinculados en este sync.</p>"}
       <p>Release: ${data.release.inPackage ? "en paquete" : "sin paquete"}. PROD: ${data.release.production ? "sí" : "no"}.</p>
       <p>Último deploy: ${esc(JSON.stringify(data.release.lastDeploy))}</p>
     </section>
@@ -1046,6 +1305,261 @@ function initials(name) {
   return String(name || "?").split(/[,\s]+/).filter(Boolean).slice(0, 2).map((p) => p[0]).join("").toUpperCase();
 }
 
+async function renderPrs() {
+  const data = await api("/api/prs");
+  paintMeta(data);
+  const coverageNote = data.warning
+    || (data.coverage === "OK"
+      ? "Azure Git sincronizado con el último sync."
+      : `Cobertura PR: ${data.coverage || "desconocida"}.`);
+  const render = () => {
+    const status = document.getElementById("pr-status")?.value || "active";
+    const repo = document.getElementById("pr-repo")?.value || "";
+    const member = document.getElementById("pr-member")?.value || "";
+    const teamOnly = document.getElementById("pr-team")?.checked ?? true;
+    const items = (data.items || []).filter((pr) => {
+      if (status === "active" && (pr.status !== "active" || pr.isDraft)) return false;
+      if (status === "draft" && !(pr.status === "active" && pr.isDraft)) return false;
+      if (status === "completed" && pr.status !== "completed") return false;
+      if (status === "abandoned" && pr.status !== "abandoned") return false;
+      if (repo && pr.repoId !== repo) return false;
+      if (member && pr.memberId !== member) return false;
+      if (teamOnly && !pr.fromTeam) return false;
+      return true;
+    });
+    const body = document.getElementById("pr-rows");
+    if (!body) return;
+    body.innerHTML = items.length ? items.map(prTableRow).join("") : `<tr><td colspan="8"><div class="empty">No hay PRs con este filtro.</div></td></tr>`;
+  };
+  main.innerHTML = `
+    <h1>PRs del equipo</h1>
+    <p class="hint">PRs de Azure Git para revisar. La nota TL queda local; el diff completo se abre en Azure. Umbral de PR viejo: ${data.prOpenDays} días.</p>
+    <p class="hint">${esc(coverageNote)}</p>
+    <section class="cards">
+      ${cardLite("Abiertos", data.counts?.active ?? 0, "activos, no draft")}
+      ${cardLite("Esperando review", data.counts?.waitingReview ?? 0, "reviewer requerido sin voto")}
+      ${cardLite("Viejos", data.counts?.stale ?? 0, `≥ ${data.prOpenDays} días`)}
+      ${cardLite("Del equipo", data.counts?.team ?? 0, "autor mapeado al roster")}
+      ${cardLite("Completados", data.counts?.completed ?? 0, "en el último sync")}
+    </section>
+    <div class="toolbar">
+      <button type="button" class="primary" id="pr-refresh">Actualizar PRs</button>
+      <label>Estado <select id="pr-status">
+        <option value="active">Abiertos</option>
+        <option value="draft">Draft</option>
+        <option value="completed">Completados</option>
+        <option value="abandoned">Abandonados</option>
+        <option value="all">Todos</option>
+      </select></label>
+      <label>Repo <select id="pr-repo">
+        <option value="">Todos</option>
+        ${(data.repos || []).map((repo) => `<option value="${esc(repo)}">${esc(repo)}</option>`).join("")}
+      </select></label>
+      <label>Autor <select id="pr-member">
+        <option value="">Todos</option>
+        ${(data.members || []).map((m) => `<option value="${esc(m.id)}">${esc(m.displayName)} (${m.openCount})</option>`).join("")}
+      </select></label>
+      <label class="pr-check"><input type="checkbox" id="pr-team" checked/> Solo el equipo</label>
+    </div>
+    <section class="panel">
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>PR</th><th>Autor</th><th>Repo</th><th>Ramas</th><th>Reviewers</th><th>Edad</th><th>Historia</th><th>TL</th></tr></thead>
+          <tbody id="pr-rows"></tbody>
+        </table>
+      </div>
+    </section>
+  `;
+  main.querySelectorAll("#pr-status, #pr-repo, #pr-member, #pr-team").forEach((el) => {
+    el.addEventListener("change", render);
+  });
+  document.getElementById("pr-refresh")?.addEventListener("click", async () => {
+    const btn = document.getElementById("pr-refresh");
+    btn.disabled = true;
+    btn.classList.add("is-busy");
+    btn.textContent = "Actualizando PRs…";
+    status("ok", "Consultando PRs en Azure Git…");
+    try {
+      await postLocal("/api/prs/sync", {});
+      status("ok", "PRs actualizados.");
+      await renderPrs();
+    } catch (err) {
+      status("error", err.message);
+      btn.disabled = false;
+      btn.classList.remove("is-busy");
+      btn.textContent = "Actualizar PRs";
+    }
+  });
+  render();
+}
+
+function prTableRow(pr) {
+  const stories = (pr.workItems || []).map((w) => w.azureId
+    ? `<a href="#/story/${w.azureId}">#${w.azureId}</a>`
+    : esc(w.title)).join(" ");
+  return `<tr>
+    <td class="item"><a href="#/pr/${encodeURIComponent(pr.id)}">${pr.azurePrId ? `#${pr.azurePrId}` : ""} ${esc(pr.title)}</a>
+      ${pr.isDraft ? `<span class="pill pr-draft">draft</span>` : ""}
+      ${pr.stale ? `<span class="pill pr-stale">viejo</span>` : ""}</td>
+    <td>${esc(pr.memberName || pr.authorName || "—")}<div class="hint">${esc(pr.memberRole || "")}</div></td>
+    <td>${esc(pr.repoId || pr.azureRepoName || "—")}</td>
+    <td class="pr-branches"><code>${esc(pr.sourceBranch || "?")}</code> → <code>${esc(pr.targetBranch || "?")}</code></td>
+    <td>${(pr.reviewers || []).map((r) => `<span class="pill pr-vote-${voteTone(r.vote)}">${esc(r.name || "?")} ${esc(voteLabel(r.vote))}</span>`).join(" ") || "—"}</td>
+    <td>${pr.ageDays}d</td>
+    <td>${stories || "—"}</td>
+    <td><span class="pill pr-tl-${esc(pr.reviewStatus)}">${esc(tlReviewLabel(pr.reviewStatus))}</span></td>
+  </tr>`;
+}
+
+async function renderPr(id) {
+  const data = await api(`/api/prs/${encodeURIComponent(id)}`);
+  if (data.error) {
+    main.innerHTML = `<section class="panel"><h1>PR no encontrado</h1><p><a href="#/prs">← PRs</a></p></section>`;
+    return;
+  }
+  const pr = data.item;
+  const files = data.files || [];
+  const threads = data.threads || [];
+  main.innerHTML = `
+    <p><a href="#/prs">← PRs</a></p>
+    <h1>${pr.azurePrId ? `#${pr.azurePrId}` : ""} ${esc(pr.title)}</h1>
+    <p class="hint">${esc(pr.repoId || pr.azureRepoName || "")} · ${esc(pr.status)}${pr.isDraft ? " · draft" : ""} · ${pr.ageDays} días · ${esc(tlReviewLabel(pr.reviewStatus))}</p>
+    <p class="toolbar">
+      ${pr.url ? `<a class="primary" href="${esc(pr.url)}" target="_blank" rel="noreferrer">Abrir en Azure</a>` : ""}
+      <button type="button" id="pr-analyze">Revisar código</button>
+    </p>
+    <section class="cards">
+      ${cardLite("Autor", pr.memberName || pr.authorName || "—", pr.memberRole || "fuera del roster")}
+      ${cardLite("Ramas", `${pr.sourceBranch || "?"} → ${pr.targetBranch || "?"}`, pr.mergeStatus || "merge")}
+      ${cardLite("Reviewers", (pr.reviewers || []).length, pr.waitingReview ? "falta voto requerido" : "votos cargados")}
+      ${cardLite("Archivos", files.length || "—", data.live?.files === "OK" ? "iteración actual" : "sin live diff")}
+    </section>
+    <section class="panel">
+      <h2>Historias</h2>
+      ${(pr.workItems || []).length ? `<ul>${pr.workItems.map((w) => `<li>${w.azureId ? `<a href="#/story/${w.azureId}">#${w.azureId}</a> ` : ""}${esc(w.title)}</li>`).join("")}</ul>` : "<p>Sin work items vinculados.</p>"}
+      <h2>Descripción</h2>
+      ${data.description ? `<pre class="pr-desc">${esc(data.description)}</pre>` : "<p>Sin descripción.</p>"}
+    </section>
+    <section class="panel">
+      <h2>Review de código</h2>
+      ${prAnalysisHtml(data.analysis)}
+    </section>
+    <section class="panel">
+      <h2>Comentar / aprobar en Azure</h2>
+      <p class="hint">${data.writesEnabled ? "El comentario y el voto van al PR real. Aprobar = vote 10. Pedir cambios = comentario + waiting for author." : "writes.enabled está apagado: solo se guarda local."}</p>
+      <label>Comentario para el PR <textarea id="pr-review-note" rows="8">${esc(data.analysis?.comment || pr.reviewNote || "")}</textarea></label>
+      <p class="toolbar">
+        <button type="button" id="pr-review-save">Guardar local</button>
+        <button type="button" id="pr-azure-comment" ${data.writesEnabled ? "" : "disabled"}>Comentar en Azure</button>
+        <button type="button" class="primary" id="pr-azure-approve" ${data.writesEnabled ? "" : "disabled"}>Aprobar PR</button>
+        <button type="button" id="pr-azure-changes" ${data.writesEnabled ? "" : "disabled"}>Pedir cambios</button>
+      </p>
+    </section>
+    <section class="panel">
+      <h2>Archivos</h2>
+      <p class="hint">${data.live?.files === "OK" ? "Lista de la iteración actual. El diff está en Azure." : "Sin lista live. El PAT no pudo leer Git (hace falta Code Read) o este PR vino de un vínculo de historia."}</p>
+      ${files.length ? `<ul class="pr-files">${files.map((f) => `<li><span class="pill">${esc(f.changeType)}</span> <code>${esc(f.path)}</code></li>`).join("")}</ul>` : "<p>Sin archivos.</p>"}
+    </section>
+    <section class="panel">
+      <h2>Comentarios</h2>
+      <p class="hint">${data.live?.threads === "OK" ? "Threads de Azure." : "Sin threads live."}</p>
+      ${threads.length ? threads.map((t) => `<article class="pr-thread">${t.comments.map((c) => `<p>${c.html || esc(c.author)}</p><p class="hint">${esc(c.author)} ${esc(c.at)}</p>`).join("")}</article>`).join("") : "<p>Sin comentarios.</p>"}
+    </section>
+  `;
+  document.getElementById("pr-analyze")?.addEventListener("click", async () => {
+    const btn = document.getElementById("pr-analyze");
+    btn.disabled = true;
+    btn.textContent = "Revisando…";
+    status("ok", "Leyendo el diff local y corriendo las reglas…");
+    try {
+      await postLocal(`/api/prs/${encodeURIComponent(pr.id)}/analyze`, {});
+      status("ok", "Review de código lista.");
+      await renderPr(pr.id);
+    } catch (err) {
+      status("error", err.message);
+      btn.disabled = false;
+      btn.textContent = "Revisar código";
+    }
+  });
+  document.getElementById("pr-review-save")?.addEventListener("click", async () => {
+    const btn = document.getElementById("pr-review-save");
+    btn.disabled = true;
+    try {
+      await postLocal(`/api/prs/${encodeURIComponent(pr.id)}/review`, {
+        status: data.analysis?.verdict === "fail" ? "changes_requested" : data.analysis?.verdict === "pass" ? "approved" : "pending",
+        note: document.getElementById("pr-review-note").value
+      });
+      status("ok", "Review TL guardada en local.");
+      await renderPr(pr.id);
+    } catch (err) {
+      status("error", err.message);
+      btn.disabled = false;
+    }
+  });
+  wireAzurePrAction("pr-azure-comment", pr.id, "comment", "Comentario publicado en el PR.");
+  wireAzurePrAction("pr-azure-approve", pr.id, "approve", "PR aprobado en Azure.");
+  wireAzurePrAction("pr-azure-changes", pr.id, "changes", "Pedido de cambios publicado en Azure.");
+}
+
+function wireAzurePrAction(buttonId, prId, action, okText) {
+  document.getElementById(buttonId)?.addEventListener("click", async () => {
+    const btn = document.getElementById(buttonId);
+    if (action === "approve" && !confirm("¿Aprobar este PR en Azure?")) return;
+    if (action === "changes" && !confirm("¿Publicar el comentario y marcar waiting for author?")) return;
+    btn.disabled = true;
+    try {
+      await postLocal(`/api/prs/${encodeURIComponent(prId)}/azure`, {
+        action,
+        text: document.getElementById("pr-review-note").value,
+        confirm: true
+      });
+      status("ok", okText);
+      await renderPr(prId);
+    } catch (err) {
+      status("error", err.message);
+      btn.disabled = false;
+    }
+  });
+}
+
+function prAnalysisHtml(analysis) {
+  if (!analysis) {
+    return `<p class="hint">Tocá Revisar código. Lee el diff (git fetch del PR) y chequea: cumple la tarea, UI en inglés, tests de back, errores, y lineamientos FE/BE.</p>`;
+  }
+  const tone = analysis.verdict === "pass" ? "ok" : analysis.verdict === "fail" ? "bad" : "warn";
+  const items = (analysis.findings || []).map((f) => `
+    <li><span class="pill pr-find-${esc(f.severity)}">${esc(f.severity === "block" ? "BLOQUEA" : "OJO")}</span>
+      <strong>${esc(f.title)}</strong>${f.path ? ` <code>${esc(f.path)}</code>` : ""}
+      <div class="hint">${esc(f.detail)}</div></li>`).join("");
+  return `
+    <p class="badge"><span class="dot ${tone}"></span>${esc(analysis.verdict)} · ${esc(analysis.summary)}</p>
+    ${analysis.error ? `<p class="hint">${esc(analysis.error)}</p>` : ""}
+    ${analysis.files?.length ? `<p class="hint">${analysis.files.length} archivo(s) en el diff.</p>` : ""}
+    ${items ? `<ul class="pr-findings">${items}</ul>` : "<p>Sin hallazgos.</p>"}`;
+}
+
+function voteLabel(vote) {
+  const n = Number(vote);
+  if (n >= 10) return "aprobó";
+  if (n >= 5) return "sugerencias";
+  if (n <= -10) return "rechazó";
+  if (n <= -5) return "esperando autor";
+  return "sin voto";
+}
+
+function voteTone(vote) {
+  const n = Number(vote);
+  if (n >= 5) return "ok";
+  if (n <= -5) return "bad";
+  return "wait";
+}
+
+function tlReviewLabel(status) {
+  if (status === "approved") return "OK TL";
+  if (status === "changes_requested") return "Pedir cambios";
+  return "Pendiente";
+}
+
 async function renderTeam() {
   const data = await api("/api/team");
   main.innerHTML = `<h1>Equipo</h1>
@@ -1201,8 +1715,8 @@ function draftHtml(d, team, defaultOwnerId) {
           }).join("")}
         </select>
       </label>
-      <button type="button" class="primary" data-action="review" data-status="approved" ${review === "approved" ? "disabled" : ""}>Aprobar</button>
-      <button type="button" data-action="review" data-status="rejected" ${review === "rejected" ? "disabled" : ""}>Descartar</button>
+      <button type="button" class="primary" data-action="review" data-status="approved" ${review === "approved" ? "disabled" : ""}>${review === "approved" ? "Aprobada" : "Aprobar"}</button>
+      <button type="button" data-action="review" data-status="rejected" ${review === "rejected" ? "disabled" : ""}>${review === "rejected" ? "Descartada" : "Descartar"}</button>
       ${review !== "pending" ? `<button type="button" data-action="review" data-status="pending">Volver a pendiente</button>` : ""}
     </div>
     <p class="hint">${esc(assigned || "UNASSIGNED")} · ${esc(d.publish_status || "local")} · ${esc(repo)}</p>
@@ -1236,7 +1750,7 @@ function sourceContextHtml(items) {
     const images = (item.attachments || []).filter((a) => a.image || String(a.contentType || "").startsWith("image/"));
     const other = (item.attachments || []).filter((a) => !images.includes(a));
     const imgTags = images.map((a) => {
-      const src = a.id && !String(a.id).startsWith("rel-") ? `/attachments/${a.id}` : azureHtml(a.sourceUrl || "");
+      const src = attachmentImageSrc(a);
       if (!src) return `<p class="hint">Imagen: ${esc(a.fileName)}</p>`;
       return `<p><img class="evidence" alt="${esc(a.fileName)}" src="${esc(src)}"/></p>`;
     }).join("");
@@ -1289,6 +1803,11 @@ function wireDraftActions(azureId, writesEnabled) {
     box.querySelectorAll("button[data-action='review']").forEach((btn) => {
       btn.addEventListener("click", async (e) => {
         e.stopPropagation();
+        const buttons = [...box.querySelectorAll("button[data-action='review']")];
+        buttons.forEach((b) => {
+          b.disabled = true;
+          b.classList.add("is-busy");
+        });
         try {
           await postLocal("/api/drafts/review", { draftId, status: btn.dataset.status });
           status("ok", btn.dataset.status === "approved" ? "Tarea aprobada." : btn.dataset.status === "rejected" ? "Tarea descartada." : "Volvió a pendiente.");
@@ -1296,6 +1815,10 @@ function wireDraftActions(azureId, writesEnabled) {
           await renderStory(azureId);
         } catch (err) {
           status("error", err.message);
+          buttons.forEach((b) => {
+            b.disabled = false;
+            b.classList.remove("is-busy");
+          });
         }
       });
     });
@@ -1374,6 +1897,19 @@ function analysesHtml(analyses) {
       ${rd.status ? `<p>Readiness análisis: ${esc(rd.status)}</p>` : ""}
     </article>`;
   }).join("");
+}
+
+function attachmentImageSrc(att) {
+  const id = String(att?.id ?? "");
+  if (id.startsWith("azure-")) {
+    return `/attachments/azure/${id.slice("azure-".length).toLowerCase()}`;
+  }
+  if (id && !id.startsWith("rel-")) return `/attachments/${id}`;
+  const fromUrl = String(att?.sourceUrl ?? "").match(
+    /attachments\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+  );
+  if (fromUrl) return `/attachments/azure/${fromUrl[1].toLowerCase()}`;
+  return "";
 }
 
 function azureHtml(value) {

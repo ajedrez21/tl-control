@@ -8,6 +8,7 @@ import { emptyCoverage, withRetry, withRetryBytes, type CoverageMap, type HttpCl
 import type { Db } from "../../storage/db.ts";
 import { withTransaction } from "../../storage/db.ts";
 import { markDemo, purgeDemoDataset } from "../../storage/backup.ts";
+import { syncPullRequests } from "./prs.ts";
 
 export interface AzureAuth {
   pat?: string;
@@ -116,6 +117,76 @@ export class AzureDevOpsClient {
     return { revisions: json.value ?? [], status: "OK" };
   }
 
+  async gitJson<T = unknown>(
+    pathAndQuery: string,
+    init?: { method?: string; body?: unknown; orgLevel?: boolean }
+  ): Promise<{ status: number; json: T | null; body: string }> {
+    const root = init?.orgLevel
+      ? `https://dev.azure.com/${encodeURIComponent(this.config.azure.organization)}/_apis`
+      : this.base();
+    const url = `${root}/${pathAndQuery.replace(/^\//, "")}`;
+    const method = init?.method ?? "GET";
+    const headers: Record<string, string> = { ...authHeader(this.auth.pat) };
+    if (init?.body !== undefined) headers["Content-Type"] = "application/json";
+    const res = await withRetry(this.http, {
+      method,
+      url,
+      headers,
+      body: init?.body !== undefined ? JSON.stringify(init.body) : undefined
+    });
+    if (!res.body) return { status: res.status, json: null, body: "" };
+    try {
+      return { status: res.status, json: JSON.parse(res.body) as T, body: res.body };
+    } catch {
+      return { status: res.status, json: null, body: res.body };
+    }
+  }
+
+  async connectionUser(): Promise<{ id: string; displayName: string }> {
+    const res = await this.gitJson<{ authenticatedUser?: { id?: string; providerDisplayName?: string; displayName?: string } }>(
+      `connectionData?api-version=${this.config.azure.apiVersion}`,
+      { orgLevel: true }
+    );
+    const user = res.json?.authenticatedUser;
+    if (res.status >= 400 || !user?.id) {
+      throw new Error("No se pudo leer el usuario del PAT en Azure.");
+    }
+    return { id: user.id, displayName: user.providerDisplayName || user.displayName || "TL" };
+  }
+
+  async addPullRequestThread(repositoryId: string, pullRequestId: number, content: string): Promise<{ id: number }> {
+    const res = await this.gitJson<{ id?: number }>(
+      `git/repositories/${encodeURIComponent(repositoryId)}/pullRequests/${pullRequestId}/threads?api-version=${this.config.azure.apiVersion}`,
+      {
+        method: "POST",
+        body: {
+          comments: [{ parentCommentId: 0, content, commentType: 1 }],
+          status: "active"
+        }
+      }
+    );
+    if (res.status === 401 || res.status === 403) {
+      throw new Error("Azure rechazó el comentario del PR. El PAT necesita Code (Read & Write) y Contribute en el repo.");
+    }
+    if (res.status >= 400 || !res.json?.id) {
+      throw new Error("Azure no aceptó el comentario del PR.");
+    }
+    return { id: res.json.id };
+  }
+
+  async setPullRequestVote(repositoryId: string, pullRequestId: number, vote: number): Promise<{ vote: number }> {
+    const user = await this.connectionUser();
+    const res = await this.gitJson<{ vote?: number }>(
+      `git/repositories/${encodeURIComponent(repositoryId)}/pullRequests/${pullRequestId}/reviewers/${encodeURIComponent(user.id)}?api-version=${this.config.azure.apiVersion}`,
+      { method: "PUT", body: { vote, id: user.id } }
+    );
+    if (res.status === 401 || res.status === 403) {
+      throw new Error("Azure rechazó el voto del PR. El PAT necesita Code (Read & Write) y que seas reviewer.");
+    }
+    if (res.status >= 400) throw new Error("Azure no aceptó el voto del PR.");
+    return { vote };
+  }
+
   async addComment(azureId: number, text: string): Promise<{ id: number; createdDate: string }> {
     const url = `${this.base()}/wit/workItems/${azureId}/comments?api-version=${this.config.azure.apiVersion}-preview.4`;
     const res = await withRetry(this.http, {
@@ -161,6 +232,51 @@ export class AzureDevOpsClient {
     return ids[0] ?? null;
   }
 
+  async createWorkItem(input: {
+    type: string;
+    title: string;
+    description: string;
+    iterationPath: string;
+    areaPath: string;
+    assignedTo: string | null;
+    tag: string;
+    extraFields?: Record<string, string>;
+    skipTagLookup?: boolean;
+  }): Promise<{ item: AzureWorkItem; reused: boolean }> {
+    if (!input.skipTagLookup) {
+      const existingId = await this.findIdByTag(input.tag);
+      if (existingId) {
+        const found = await this.readWorkItem(existingId);
+        return { item: found, reused: true };
+      }
+    }
+    let type = input.type;
+    let patch = rootWorkItemPatch({ ...input, type });
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const item = await this.postWorkItem(type, patch);
+        return { item, reused: false };
+      } catch (error) {
+        lastError = error;
+        const alt = alternateWorkItemType(type);
+        if (isMissingWorkItemType(error) && alt) {
+          process.stdout.write(`[tl-control] Azure no tiene «${type}»; reintento como «${alt}».\n`);
+          type = alt;
+          patch = rootWorkItemPatch({ ...input, type });
+          continue;
+        }
+        if (!(error instanceof AzureUnavailableError) || error.status !== 400) break;
+        const next = dropRejectedField(patch, error.message);
+        if (!next) break;
+        patch = next;
+      }
+    }
+    const raced = await this.findIdByTag(input.tag).catch(() => null);
+    if (raced) return { item: await this.readWorkItem(raced), reused: true };
+    throw lastError instanceof Error ? lastError : new AzureUnavailableError("No se pudo crear la historia en Azure", 500, "workItems");
+  }
+
   async createChildWorkItem(input: {
     type: string;
     parentAzureId: number;
@@ -170,11 +286,14 @@ export class AzureDevOpsClient {
     areaPath: string;
     assignedTo: string | null;
     tag: string;
+    skipTagLookup?: boolean;
   }): Promise<{ item: AzureWorkItem; reused: boolean }> {
-    const existingId = await this.findIdByTag(input.tag);
-    if (existingId) {
-      const found = await this.readWorkItem(existingId);
-      return { item: found, reused: true };
+    if (!input.skipTagLookup) {
+      const existingId = await this.findIdByTag(input.tag);
+      if (existingId) {
+        const found = await this.readWorkItem(existingId);
+        return { item: found, reused: true };
+      }
     }
 
     const parentUrl = `${this.base()}/wit/workItems/${input.parentAzureId}`;
@@ -203,6 +322,55 @@ export class AzureDevOpsClient {
     const item = items[0];
     if (!item) throw new AzureUnavailableError(`No se pudo leer el work item ${azureId}`, 404, "workItems");
     return item;
+  }
+
+  async uploadAttachment(fileName: string, content: string): Promise<{ id: string; url: string }> {
+    const url = `${this.base()}/wit/attachments?fileName=${encodeURIComponent(fileName)}&api-version=${this.config.azure.apiVersion}`;
+    const res = await this.http.request({
+      method: "POST",
+      url,
+      headers: { "Content-Type": "application/octet-stream", ...authHeader(this.auth.pat) },
+      body: content
+    });
+    if (res.status === 401 || res.status === 403) {
+      throw new AzureUnavailableError("Sin permiso para adjuntar archivos en Azure", res.status, "attachments");
+    }
+    if (res.status >= 400) {
+      throw new AzureUnavailableError(shortAzureError(res.status, res.body), res.status, "attachments");
+    }
+    const json = JSON.parse(res.body) as { id?: string; url?: string };
+    if (!json.url) throw new AzureUnavailableError("Azure no devolvió la URL del adjunto", 500, "attachments");
+    return { id: json.id || "", url: json.url };
+  }
+
+  async addAttachedFile(azureId: number, attachmentUrl: string, comment: string): Promise<AzureWorkItem> {
+    const url = `${this.base()}/wit/workitems/${azureId}?api-version=${this.config.azure.apiVersion}`;
+    return this.sendWorkItemPatch(url, [
+      {
+        op: "add",
+        path: "/relations/-",
+        value: { rel: "AttachedFile", url: attachmentUrl, attributes: { comment } }
+      }
+    ]);
+  }
+
+  async attachFileToWorkItems(ids: number[], fileName: string, content: string, comment: string): Promise<void> {
+    const unique = [...new Set(ids.filter((id) => Number.isFinite(id) && id > 0))];
+    let uploadedUrl: string | null = null;
+    for (const id of unique) {
+      const item = await this.readWorkItem(id);
+      const existing = (item.relations ?? []).find(
+        (rel) => rel.rel === "AttachedFile" && String(rel.attributes?.name ?? "") === fileName
+      );
+      if (existing) {
+        uploadedUrl = existing.url;
+        continue;
+      }
+      if (!uploadedUrl) {
+        uploadedUrl = (await this.uploadAttachment(fileName, content)).url;
+      }
+      await this.addAttachedFile(id, uploadedUrl, comment);
+    }
   }
 
   async updateWorkItemFields(azureId: number, fields: Record<string, string>): Promise<AzureWorkItem> {
@@ -243,6 +411,29 @@ interface JsonPatch {
   value: unknown;
 }
 
+function rootWorkItemPatch(input: {
+  title: string;
+  description: string;
+  iterationPath: string;
+  areaPath: string;
+  assignedTo: string | null;
+  tag: string;
+  extraFields?: Record<string, string>;
+}): JsonPatch[] {
+  const patch: JsonPatch[] = [
+    { op: "add", path: "/fields/System.Title", value: input.title },
+    { op: "add", path: "/fields/System.Description", value: input.description },
+    { op: "add", path: "/fields/System.IterationPath", value: input.iterationPath },
+    { op: "add", path: "/fields/System.Tags", value: input.tag }
+  ];
+  if (input.areaPath) patch.push({ op: "add", path: "/fields/System.AreaPath", value: input.areaPath });
+  if (input.assignedTo) patch.push({ op: "add", path: "/fields/System.AssignedTo", value: input.assignedTo });
+  for (const [name, value] of Object.entries(input.extraFields ?? {})) {
+    if (value) patch.push({ op: "add", path: `/fields/${name}`, value });
+  }
+  return patch;
+}
+
 function workItemPatch(
   input: {
     title: string;
@@ -269,6 +460,21 @@ function workItemPatch(
   if (input.areaPath) patch.push({ op: "add", path: "/fields/System.AreaPath", value: input.areaPath });
   if (input.assignedTo) patch.push({ op: "add", path: "/fields/System.AssignedTo", value: input.assignedTo });
   return patch;
+}
+
+function alternateWorkItemType(type: string): string | null {
+  const key = type.trim().toLowerCase();
+  if (key === "user story") return "Product Backlog Item";
+  if (key === "product backlog item") return "User Story";
+  return null;
+}
+
+function isMissingWorkItemType(error: unknown): boolean {
+  return (
+    error instanceof AzureUnavailableError &&
+    (error.status === 404 || error.status === 400) &&
+    /VS402323/i.test(error.message)
+  );
 }
 
 function dropRejectedField(patch: JsonPatch[], message: string): JsonPatch[] | null {
@@ -489,11 +695,15 @@ export async function syncIteration(
     coverage.revisions = items.length === 0 ? "OK" : revStatus;
     coverage.relations = "OK";
     coverage.attachments = "NOT_AVAILABLE";
-    coverage.pullRequests = "NOT_AVAILABLE";
     coverage.builds = "NOT_AVAILABLE";
     coverage.deployments = "NOT_AVAILABLE";
 
     persistWorkItems(db, config, items, syncRunId, { comments, revisions });
+    try {
+      coverage.pullRequests = await syncPullRequests(db, config, client);
+    } catch {
+      coverage.pullRequests = "ERROR";
+    }
     upsertMembers(db, config);
     if (!isPlaceholderOrg(config.azure.organization)) {
       purgeDemoDataset(db);

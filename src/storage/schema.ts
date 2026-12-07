@@ -361,10 +361,76 @@ CREATE TABLE IF NOT EXISTS pull_requests (
   status TEXT,
   url TEXT,
   created_at TEXT,
-  source TEXT NOT NULL
+  source TEXT NOT NULL,
+  azure_pr_id INTEGER,
+  azure_repo_id TEXT,
+  azure_repo_name TEXT,
+  author_id TEXT,
+  author_name TEXT,
+  member_id TEXT,
+  source_branch TEXT,
+  target_branch TEXT,
+  is_draft INTEGER NOT NULL DEFAULT 0,
+  merge_status TEXT,
+  reviewers_json TEXT,
+  work_items_json TEXT,
+  description TEXT,
+  updated_at TEXT,
+  closed_at TEXT,
+  fetched_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pr_reviews (
+  pr_id TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  note TEXT,
+  reviewed_at TEXT,
+  reviewed_by TEXT,
+  posted_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pr_analyses (
+  pr_id TEXT PRIMARY KEY,
+  verdict TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gap_scans (
+  id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  ncslite_sha TEXT,
+  frontend_sha TEXT,
+  backend_sha TEXT,
+  payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gap_items (
+  id TEXT PRIMARY KEY,
+  scan_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  module TEXT,
+  screen TEXT,
+  menu_path TEXT,
+  form_name TEXT,
+  form_path TEXT,
+  nweb_json TEXT,
+  sps_json TEXT,
+  story_payload_json TEXT,
+  be_payload_json TEXT,
+  fe_payload_json TEXT,
+  story_azure_id INTEGER,
+  be_azure_id INTEGER,
+  fe_azure_id INTEGER,
+  review_status TEXT NOT NULL DEFAULT 'pending',
+  publish_status TEXT NOT NULL DEFAULT 'local',
+  override_status TEXT,
+  idempotency_key TEXT UNIQUE,
+  updated_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_wi_iteration ON work_items(iteration_id);
 CREATE INDEX IF NOT EXISTS idx_wi_assigned ON work_items(assigned_to_id);
 CREATE INDEX IF NOT EXISTS idx_alerts_rule ON alerts(rule_id);
+CREATE INDEX IF NOT EXISTS idx_gap_status ON gap_items(status);
 `;

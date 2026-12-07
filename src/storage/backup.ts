@@ -39,6 +39,8 @@ export function lastSync(
 
 export function purgeDemoDataset(db: Db): void {
   const prefix = "fabrikam-demo/%";
+  db.prepare("DELETE FROM pr_analyses WHERE pr_id IN (SELECT id FROM pull_requests WHERE source = ? OR work_item_id LIKE ?)").run("demo", prefix);
+  db.prepare("DELETE FROM pr_reviews WHERE pr_id IN (SELECT id FROM pull_requests WHERE source = ? OR work_item_id LIKE ?)").run("demo", prefix);
   const tables = [
     "comments",
     "work_item_revisions",

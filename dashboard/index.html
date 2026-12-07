@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com"/>
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
-  <link rel="stylesheet" href="/styles.css?v=ui-sql2"/>
+  <link rel="stylesheet" href="/styles.css?v=prs-review1"/>
 </head>
 <body>
   <a class="skip" href="#main">Saltar al contenido</a>
@@ -23,8 +23,10 @@
       <a href="#/home" data-route="home">Inicio</a>
       <a href="#/seguimiento" data-route="seguimiento">Seguimiento</a>
       <a href="#/grid" data-route="grid">Grilla</a>
+      <a href="#/gap" data-route="gap">NCSL→NWEB</a>
       <a href="#/sp" data-route="sp">SP</a>
       <a href="#/team" data-route="team">Equipo</a>
+      <a href="#/prs" data-route="prs">PRs</a>
       <a href="#/releases" data-route="releases">Releases</a>
       <a href="#/security" data-route="security">Seguridad</a>
       <a href="#/history" data-route="history">Historial</a>
@@ -44,7 +46,16 @@
       <button type="button" id="modal-close" class="primary">Cerrar</button>
     </div>
   </div>
+  <div id="gap-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="gap-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-head">
+        <h2 id="gap-modal-title">Pantalla</h2>
+        <button type="button" id="gap-modal-close" class="primary">Cerrar</button>
+      </div>
+      <div id="gap-modal-body" class="modal-body"></div>
+    </div>
+  </div>
   <script src="/charts.js"></script>
-  <script src="/app.js?v=ui-sql4"></script>
+  <script src="/app.js?v=prs-review1"></script>
 </body>
 </html>
